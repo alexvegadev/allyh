@@ -309,16 +309,10 @@ async fn test_streamable_http_and_sse_transport() {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 16_384];
-            let Ok(n) = socket.read(&mut buf).await else {
+            let Some(body) = read_http_body(&mut socket).await else {
                 continue;
             };
-            if n == 0 {
-                continue;
-            }
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-            let req: Value = match serde_json::from_str(body) {
+            let req: Value = match serde_json::from_str(body.trim()) {
                 Ok(v) => v,
                 Err(_) => {
                     let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -464,4 +458,44 @@ async fn test_streamable_http_and_sse_transport() {
 
     mgr.shutdown_all().await;
     server_task.abort();
+}
+
+async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers = String::from_utf8_lossy(&data[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let body_start = header_end + 4;
+    while data.len().saturating_sub(body_start) < content_length {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_end = (body_start + content_length).min(data.len());
+    Some(String::from_utf8_lossy(&data[body_start..body_end]).into_owned())
 }

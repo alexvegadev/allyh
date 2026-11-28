@@ -6,6 +6,7 @@ use allyh_core::{
     AllyHOrchestrator, HarnessSpec, HybridRouter, ModelProfile, OrchestratorConfig,
     RigCompletionBackend,
 };
+use allyh_env::GitTracker;
 use allyh_memory::{
     DEFAULT_SCOPE_ID, DeterministicHashEmbedder, MemoryStore, SimMemoryMode, SimProblemEntry,
     SimProblemRef, StorageConfig, compute_repo_id,
@@ -178,8 +179,8 @@ async fn five_step_sim_and_crsi_acceptance_suite() {
     .await
     .expect("connect");
 
-    let repo_a = compute_repo_id(&repo_a_dir.to_string_lossy());
-    let repo_b = compute_repo_id(&repo_b_dir.to_string_lossy());
+    let repo_a = compute_repo_id(&GitTracker::new(&repo_a_dir).canonical_repo_identifier());
+    let repo_b = compute_repo_id(&GitTracker::new(&repo_b_dir).canonical_repo_identifier());
 
     // -----------------------------------------------------------------------
     // Step 1 & 2: Source RSI + Strict Disjoint Evolve/Held-Out Split Isolation
