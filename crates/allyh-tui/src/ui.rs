@@ -396,11 +396,12 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
     let hints = match app.focus {
         FocusPane::Input if chooser => " ↑↓ choose   Tab complete   Esc close ",
         FocusPane::Input if area.width < 62 => " Enter send   Tab inspect ",
-        FocusPane::Input => " Enter send   Alt+Enter newline   Tab inspect ",
-        FocusPane::Chat if area.width < 55 => " ↑↓ scroll   F2 tools   Esc compose ",
-        FocusPane::Chat => " ↑↓ scroll   PgUp/PgDn page   F2 tools   Esc compose ",
-        FocusPane::Memories if area.width < 55 => " ↑↓ select   p pin   x retire   Esc back ",
-        FocusPane::Memories => " ↑↓ select   p pin/unpin   x invalidate   Esc compose ",
+        FocusPane::Input if area.width < 88 => " Enter send   Ctrl+V paste   Tab inspect ",
+        FocusPane::Input => " Enter send   Alt+Enter newline   Ctrl+V paste   Ctrl+Y copy   F3 select ",
+        FocusPane::Chat if area.width < 55 => " ↑↓ scroll   y copy   Esc compose ",
+        FocusPane::Chat => " ↑↓ scroll   PgUp/PgDn page   y copy   F2 tools   F3 select   Esc compose ",
+        FocusPane::Memories if area.width < 55 => " ↑↓ select   y copy   p pin   x retire ",
+        FocusPane::Memories => " ↑↓ select   y copy   p pin/unpin   x invalidate   Esc compose ",
     };
     let block = panel("Prompt", if focused { MINT } else { EDGE })
         .style(ink(TEXT).bg(PANEL))
@@ -458,6 +459,9 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         }
     }
     if area.width >= 72 {
+        if !app.mouse_capture_enabled {
+            stats.push_span(Span::styled("  Select(F3) ", bold(AMBER)));
+        }
         stats.push_span(Span::styled("  Worker ", ink(MUTED)));
         stats.push_span(Span::styled(
             format!("{} ", app.worker_status_label()),

@@ -989,4 +989,182 @@ async fn test_multi_agent_worktree_isolation_cross_scope_warning_and_promotion()
     let _ = WorktreeManager::remove_worktree(&main_repo, "task-auth", true).expect("remove wt");
 }
 
+#[tokio::test]
+async fn test_live_memory_refresh_in_actor_and_inspector_snapshot() {
+    use allyh_core::{UiEvent, UserCommand};
+    use allyh_memory::{CandidateDecision, HeuristicConflictJudge, MemoryConsolidator};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_dir = tmp.path().join("db");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("mkdir");
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").expect("write");
+
+    let orch = AllyHOrchestrator::initialize(
+        make_config(&repo_dir, &db_dir, "default"),
+        offline_router(),
+        None,
+    )
+    .await
+    .expect("init");
+    let store_handle = orch.store().clone();
+    let repo_id = orch.repo_id().to_string();
+    let scope_id = orch.scope_id().to_string();
+
+    let (cmd_tx, mut ui_rx) = orch.spawn_actor();
+
+    // 1. Initial inspector snapshot has 0 memories.
+    let initial = tokio::time::timeout(Duration::from_secs(5), ui_rx.recv())
+        .await
+        .expect("initial event timeout")
+        .expect("initial event");
+    match initial {
+        UiEvent::InspectorUpdated(snap) => assert!(snap.activated_memories.is_empty()),
+        other => panic!("expected initial InspectorUpdated, got {other:?}"),
+    }
+
+    // 2. Creating a memory via UserCommand::RecordDecision refreshes inspector immediately.
+    cmd_tx
+        .send(UserCommand::RecordDecision(CandidateDecision {
+            topic: "storage".into(),
+            rule_statement: "Store all state in out-of-tree LanceDB".into(),
+            rationale: "No markdown files in repo".into(),
+            affected_paths: Vec::new(),
+        }))
+        .expect("send RecordDecision");
+
+    let mut saw_first = false;
+    for _ in 0..5 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ui_rx.recv())
+            .await
+            .expect("record timeout")
+            .expect("record event");
+        if let UiEvent::InspectorUpdated(snap) = ev {
+            assert_eq!(snap.activated_memories.len(), 1);
+            assert!(snap.activated_memories[0]
+                .decision
+                .rule_statement
+                .contains("out-of-tree LanceDB"));
+            saw_first = true;
+            break;
+        }
+    }
+    assert!(saw_first, "RecordDecision must push InspectorUpdated");
+
+    // 3. Creating a memory via natural-language prompt ("Remember: ...") refreshes inspector.
+    cmd_tx
+        .send(UserCommand::SendPrompt(
+            "Remember: always use snake_case for database columns".into(),
+        ))
+        .expect("send prompt");
+
+    let mut saw_second = false;
+    let mut saw_notice = false;
+    let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < prompt_deadline {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ui_rx.recv())
+            .await
+            .expect("prompt timeout")
+            .expect("prompt event");
+        match ev {
+            UiEvent::SystemNotice(msg) if msg.contains("Memory updated") => {
+                saw_notice = true;
+            }
+            UiEvent::InspectorUpdated(snap) if snap.activated_memories.len() == 2 => {
+                assert!(snap
+                    .activated_memories
+                    .iter()
+                    .any(|m| m.decision.rule_statement.contains("snake_case")));
+                saw_second = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_notice, "post-turn consolidation should notify UI");
+    assert!(saw_second, "post-turn consolidation must refresh InspectorUpdated");
+
+    // 4. External memory creation (e.g., CLI/MCP/other session) is picked up by /memories AND auto-poll!
+    let external_consolidator =
+        MemoryConsolidator::new(store_handle.clone(), Arc::new(HeuristicConflictJudge));
+    external_consolidator
+        .consolidate_decision(
+            &repo_id,
+            &scope_id,
+            CandidateDecision {
+                topic: "logging".into(),
+                rule_statement: "Use tracing instead of println in library crates".into(),
+                rationale: "Structured logs".into(),
+                affected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("external memory 3");
+
+    cmd_tx
+        .send(UserCommand::RequestMemories)
+        .expect("send RequestMemories");
+    let mut saw_list = false;
+    let mut saw_updated_3 = false;
+    for _ in 0..10 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ui_rx.recv())
+            .await
+            .expect("memories timeout")
+            .expect("memories event");
+        match ev {
+            UiEvent::MemoriesList(list) => {
+                assert_eq!(list.len(), 3);
+                saw_list = true;
+            }
+            UiEvent::InspectorUpdated(snap) if snap.activated_memories.len() == 3 => {
+                saw_updated_3 = true;
+            }
+            _ => {}
+        }
+        if saw_list && saw_updated_3 {
+            break;
+        }
+    }
+    assert!(saw_list && saw_updated_3, "/memories must emit both MemoriesList and InspectorUpdated");
+
+    // 5. Another external memory created with NO user command triggers automatic background refresh!
+    external_consolidator
+        .consolidate_decision(
+            &repo_id,
+            &scope_id,
+            CandidateDecision {
+                topic: "tui".into(),
+                rule_statement: "Keep TUI render loop non-blocking".into(),
+                rationale: "Smooth 60fps interaction".into(),
+                affected_paths: Vec::new(),
+            },
+        )
+        .await
+        .expect("external memory 4");
+
+    let mut saw_auto_refresh = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(3), ui_rx.recv()).await {
+            Ok(Some(UiEvent::InspectorUpdated(snap))) if snap.activated_memories.len() == 4 => {
+                assert!(snap
+                    .activated_memories
+                    .iter()
+                    .any(|m| m.decision.rule_statement.contains("non-blocking")));
+                saw_auto_refresh = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        saw_auto_refresh,
+        "external memory write must automatically refresh TUI inspector without manual command"
+    );
+
+    let _ = cmd_tx.send(UserCommand::Shutdown);
+}
+
+
 

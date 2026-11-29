@@ -723,6 +723,41 @@ impl AllyHOrchestrator {
         Ok(delta)
     }
 
+    /// Query all live active decisions from LanceDB, preserving relevance scores from the
+    /// latest retrieval and pin flags, ordered pinned-first then newest-first.
+    async fn live_inspector_memories(&self) -> Result<Vec<ScoredDecision>> {
+        let score_by_id: std::collections::HashMap<&str, f32> = self
+            .last_activated_memories
+            .iter()
+            .map(|m| (m.decision.id.as_str(), m.score))
+            .collect();
+        let active = self
+            .store
+            .list_active_decisions(&self.repo_id, &self.scope_id)
+            .await?;
+        let mut memories: Vec<ScoredDecision> = active
+            .into_iter()
+            .map(|decision| {
+                let pinned = self.pinned_decision_ids.contains(&decision.id);
+                let score = score_by_id
+                    .get(decision.id.as_str())
+                    .copied()
+                    .unwrap_or(1.0);
+                ScoredDecision {
+                    decision,
+                    score,
+                    pinned,
+                }
+            })
+            .collect();
+        memories.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.decision.valid_at.cmp(&a.decision.valid_at))
+        });
+        Ok(memories)
+    }
+
     /// Build the live [`InspectorSnapshot`] displayed in the TUI sidebar & status bar.
     pub async fn inspector_snapshot(&self) -> Result<InspectorSnapshot> {
         let tasks = self.store.list_tasks(&self.repo_id, &self.scope_id).await?;
@@ -745,10 +780,7 @@ impl AllyHOrchestrator {
             .await?;
         let sim_problems_count = latest_sim.as_ref().map(|l| l.problems.len()).unwrap_or(0);
         let sim_run_id = latest_sim.map(|l| l.run.run_id);
-        let mut memories = self.last_activated_memories.clone();
-        for m in &mut memories {
-            m.pinned = self.pinned_decision_ids.contains(&m.decision.id);
-        }
+        let memories = self.live_inspector_memories().await?;
 
         let oob = self
             .last_env_delta
@@ -1058,6 +1090,41 @@ impl AllyHOrchestrator {
         if !consolidated_decisions.is_empty() {
             let _ = self.refresh_activated_memories(prompt).await;
             self.sleep_worker.enqueue(SleepJob::OptimizeTables);
+            if let Some(tx) = ui_tx {
+                let added = consolidated_decisions
+                    .iter()
+                    .filter(|o| matches!(o.action, allyh_memory::ConsolidationAction::Add))
+                    .count();
+                let updated = consolidated_decisions
+                    .iter()
+                    .filter(|o| matches!(o.action, allyh_memory::ConsolidationAction::Update { .. }))
+                    .count();
+                let invalidated = consolidated_decisions
+                    .iter()
+                    .filter(|o| {
+                        matches!(
+                            o.action,
+                            allyh_memory::ConsolidationAction::Invalidate { .. }
+                        )
+                    })
+                    .count();
+                if added + updated + invalidated > 0 {
+                    let mut parts = Vec::new();
+                    if added > 0 {
+                        parts.push(format!("{added} added"));
+                    }
+                    if updated > 0 {
+                        parts.push(format!("{updated} updated"));
+                    }
+                    if invalidated > 0 {
+                        parts.push(format!("{invalidated} invalidated"));
+                    }
+                    let _ = tx.send(UiEvent::SystemNotice(format!(
+                        "Memory updated ({}).",
+                        parts.join(", ")
+                    )));
+                }
+            }
         }
 
         // Persist updated session record (with cumulative cache & USD cost telemetry) out-of-tree.
@@ -1174,24 +1241,70 @@ impl AllyHOrchestrator {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
         let mut worker_status_rx = self.sleep_worker.subscribe_status();
-        let ui_tx_status = ui_tx.clone();
-        tokio::spawn(async move {
-            while worker_status_rx.changed().await.is_ok() {
-                let status = worker_status_rx.borrow().clone();
-                let _ = ui_tx_status.send(UiEvent::WorkerStatusChanged(status));
-            }
-        });
 
         tokio::spawn(async move {
+            let mut last_memory_fingerprint: Vec<(String, i64, bool)> = Vec::new();
             if let Ok(snap) = self.inspector_snapshot().await {
+                last_memory_fingerprint = memory_fingerprint(&snap.activated_memories);
                 let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
             }
 
-            while let Some(cmd) = cmd_rx.recv().await {
+            let mut memory_poll = tokio::time::interval(Duration::from_secs(2));
+            memory_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick so we only poll after the first interval.
+            memory_poll.tick().await;
+
+            loop {
+                let cmd = tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break };
+                        cmd
+                    }
+                    changed = worker_status_rx.changed() => {
+                        if changed.is_ok() {
+                            let status = worker_status_rx.borrow().clone();
+                            let _ = ui_tx.send(UiEvent::WorkerStatusChanged(status.clone()));
+                            if status == WorkerStatus::Idle
+                                && let Ok(memories) = self.live_inspector_memories().await
+                            {
+                                let fp = memory_fingerprint(&memories);
+                                if fp != last_memory_fingerprint {
+                                    last_memory_fingerprint = fp;
+                                    self.last_activated_memories = memories;
+                                    if let Ok(snap) = self.inspector_snapshot().await {
+                                        let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ = memory_poll.tick() => {
+                        if let Ok(memories) = self.live_inspector_memories().await {
+                            let fp = memory_fingerprint(&memories);
+                            if fp != last_memory_fingerprint {
+                                last_memory_fingerprint = fp;
+                                self.last_activated_memories = memories;
+                                if let Ok(snap) = self.inspector_snapshot().await {
+                                    let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
                 match cmd {
                     UserCommand::SendPrompt(prompt) => {
-                        if let Err(err) = self.handle_prompt(&prompt, Some(&ui_tx)).await {
-                            let _ = ui_tx.send(UiEvent::Error(err.to_string()));
+                        match self.handle_prompt(&prompt, Some(&ui_tx)).await {
+                            Ok(_) => {
+                                if let Ok(memories) = self.live_inspector_memories().await {
+                                    last_memory_fingerprint = memory_fingerprint(&memories);
+                                    self.last_activated_memories = memories;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = ui_tx.send(UiEvent::Error(err.to_string()));
+                            }
                         }
                     }
                     UserCommand::ProposePlan(plan) => {
@@ -1251,6 +1364,7 @@ impl AllyHOrchestrator {
                             if pinned { "pinned" } else { "unpinned" }
                         )));
                         if let Ok(snap) = self.inspector_snapshot().await {
+                            last_memory_fingerprint = memory_fingerprint(&snap.activated_memories);
                             let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
                         }
                     }
@@ -1267,6 +1381,8 @@ impl AllyHOrchestrator {
                                 "Logically invalidated {n} memory record(s) for `{short_id}`{suffix}"
                             )));
                             if let Ok(snap) = self.inspector_snapshot().await {
+                                last_memory_fingerprint =
+                                    memory_fingerprint(&snap.activated_memories);
                                 let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
                             }
                         }
@@ -1282,6 +1398,8 @@ impl AllyHOrchestrator {
                                     outcome.action
                                 )));
                                 if let Ok(snap) = self.inspector_snapshot().await {
+                                    last_memory_fingerprint =
+                                        memory_fingerprint(&snap.activated_memories);
                                     let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
                                 }
                             }
@@ -1290,9 +1408,14 @@ impl AllyHOrchestrator {
                             }
                         }
                     }
-                    UserCommand::RequestMemories => match self.refresh_activated_memories("").await {
+                    UserCommand::RequestMemories => match self.live_inspector_memories().await {
                         Ok(list) => {
+                            last_memory_fingerprint = memory_fingerprint(&list);
+                            self.last_activated_memories = list.clone();
                             let _ = ui_tx.send(UiEvent::MemoriesList(list));
+                            if let Ok(snap) = self.inspector_snapshot().await {
+                                let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
+                            }
                         }
                         Err(err) => {
                             let _ = ui_tx.send(UiEvent::Error(err.to_string()));
@@ -1755,7 +1878,10 @@ impl AllyHOrchestrator {
                     UserCommand::RefreshEnv { run_build_check } => {
                         match self.refresh_env(run_build_check).await {
                             Ok(_) => {
+                                let _ = self.refresh_activated_memories("").await;
                                 if let Ok(snap) = self.inspector_snapshot().await {
+                                    last_memory_fingerprint =
+                                        memory_fingerprint(&snap.activated_memories);
                                     let _ = ui_tx.send(UiEvent::InspectorUpdated(snap));
                                 }
                             }
@@ -1816,4 +1942,17 @@ impl AllyHOrchestrator {
             }],
         }
     }
+}
+
+fn memory_fingerprint(memories: &[ScoredDecision]) -> Vec<(String, i64, bool)> {
+    memories
+        .iter()
+        .map(|m| {
+            (
+                m.decision.id.clone(),
+                m.decision.valid_at.timestamp_micros(),
+                m.pinned,
+            )
+        })
+        .collect()
 }

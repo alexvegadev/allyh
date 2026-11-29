@@ -1,6 +1,7 @@
 mod app;
 mod ci_cli;
 mod cli;
+mod clipboard;
 mod config_cli;
 mod highlight;
 mod lsp_cli;
@@ -22,8 +23,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -41,6 +42,7 @@ fn restore_terminal_state() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
@@ -55,7 +57,12 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode().context("enable raw mode")?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
             let _ = disable_raw_mode();
             return Err(err).context("enter alternate screen");
         }
@@ -75,6 +82,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen
         );
@@ -243,7 +251,16 @@ async fn run_tui_loop(
     ui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<allyh_core::UiEvent>,
 ) -> Result<()> {
     let mut event_stream = EventStream::new();
+    let mut active_mouse_capture = app.mouse_capture_enabled;
     while !app.should_quit {
+        if app.mouse_capture_enabled != active_mouse_capture {
+            if app.mouse_capture_enabled {
+                let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+            } else {
+                let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+            }
+            active_mouse_capture = app.mouse_capture_enabled;
+        }
         terminal.draw(|frame| ui::render(frame, app, highlighter))?;
         tokio::select! {
             received = ui_rx.recv() => {
@@ -270,6 +287,14 @@ fn handle_terminal_event(
     app: &mut AppState,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UserCommand>,
 ) {
+    if let Event::Paste(pasted) = event {
+        if !app.is_gate_modal_open() {
+            app.focus = FocusPane::Input;
+            app.paste_text(&pasted);
+        }
+        return;
+    }
+
     if let Event::Mouse(mouse) = event {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -300,6 +325,10 @@ fn handle_terminal_event(
                     app.chat_scroll.navigate(KeyCode::Down);
                 }
             }
+            MouseEventKind::Down(MouseButton::Right) if !app.is_gate_modal_open() => {
+                app.focus = FocusPane::Input;
+                paste_from_clipboard(app);
+            }
             _ => {}
         }
         return;
@@ -312,7 +341,16 @@ fn handle_terminal_event(
         return;
     }
 
-    // Global quit shortcut
+    // Ctrl+Shift+C copies contextual snippet to system clipboard instead of quitting.
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        copy_contextual_snippet(app);
+        return;
+    }
+
+    // Global quit shortcut (Ctrl+C without Shift)
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
@@ -321,11 +359,17 @@ fn handle_terminal_event(
         return;
     }
 
-    // One-key copy of latest code block / expanded tool card / diff via OSC 52
+    // One-key copy of latest code block / expanded tool card / diff / selected memory
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('y' | 'Y'))
     {
-        copy_latest_snippet(app);
+        copy_contextual_snippet(app);
+        return;
+    }
+
+    // Toggle mouse capture vs native terminal text selection
+    if key.code == KeyCode::F(3) {
+        app.toggle_mouse_capture();
         return;
     }
 
@@ -359,7 +403,7 @@ fn handle_terminal_event(
                 app.diff_side_by_side = !app.diff_side_by_side;
             }
             KeyCode::Char('y' | 'Y') => {
-                copy_latest_snippet(app);
+                copy_contextual_snippet(app);
             }
             other => app.diff_scroll.navigate(other),
         }
@@ -379,6 +423,16 @@ fn handle_terminal_event(
             }
             other => app.plan_scroll.navigate(other),
         }
+        return;
+    }
+
+    // Clipboard paste shortcuts: Ctrl+V, Ctrl+Shift+V, Shift+Insert
+    let is_paste_shortcut = (key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('v' | 'V')))
+        || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert);
+    if is_paste_shortcut {
+        app.focus = FocusPane::Input;
+        paste_from_clipboard(app);
         return;
     }
 
@@ -435,6 +489,7 @@ fn handle_pane_key(
         FocusPane::Memories => match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.select_prev_memory(),
             KeyCode::Down | KeyCode::Char('j') => app.select_next_memory(),
+            KeyCode::Char('y' | 'Y') => copy_contextual_snippet(app),
             KeyCode::Char('p') => {
                 if let Some(id) = app.selected_memory_id() {
                     let _ = cmd_tx.send(UserCommand::PinMemory(id));
@@ -451,7 +506,7 @@ fn handle_pane_key(
             _ => {}
         },
         FocusPane::Chat => match key.code {
-            KeyCode::Char('y' | 'Y') => copy_latest_snippet(app),
+            KeyCode::Char('y' | 'Y') => copy_contextual_snippet(app),
             other => app.chat_scroll.navigate(other),
         },
         FocusPane::Input => match key.code {
@@ -463,6 +518,9 @@ fn handle_pane_key(
                 let text = app.take_input_text();
                 if let Some(cmd) = app.parse_submission(&text) {
                     let _ = cmd_tx.send(cmd);
+                }
+                if let Some((kind, content)) = app.pending_copy.take() {
+                    copy_snippet_to_clipboard(app, kind, &content);
                 }
             }
             KeyCode::Enter => {
@@ -481,50 +539,70 @@ fn handle_pane_key(
     }
 }
 
-fn copy_latest_snippet(app: &mut AppState) {
-    if let Some((kind, content)) = app.latest_copyable_snippet() {
-        write_osc52_clipboard(&content);
-        app.entries.push(crate::app::ChatEntry::System(format!(
-            "Copied {kind} ({} chars) to terminal clipboard (OSC 52).",
-            content.len()
-        )));
+fn copy_contextual_snippet(app: &mut AppState) {
+    if let Some((kind, content)) = app.copyable_snippet("") {
+        copy_snippet_to_clipboard(app, kind, &content);
     } else {
         app.entries.push(crate::app::ChatEntry::System(
-            "Nothing to copy yet (no diff, tool card, or assistant code block).".to_string(),
+            "Nothing to copy yet (no diff, tool card, assistant code block, or memory).".to_string(),
         ));
     }
 }
 
-fn write_osc52_clipboard(text: &str) {
-    use std::io::Write;
-    let encoded = base64_encode(text.as_bytes());
-    let mut out = io::stdout();
-    let _ = write!(out, "\x1b]52;c;{encoded}\x07");
-    let _ = out.flush();
+fn copy_snippet_to_clipboard(app: &mut AppState, kind: &str, content: &str) {
+    let target = write_clipboard(content);
+    app.entries.push(crate::app::ChatEntry::System(format!(
+        "Copied {kind} ({} chars) to {}.",
+        content.len(),
+        target.label()
+    )));
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+fn paste_from_clipboard(app: &mut AppState) {
+    match read_clipboard() {
+        Ok(text) if !text.is_empty() => {
+            app.paste_text(&text);
         }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
+        Ok(_) => {
+            app.entries.push(crate::app::ChatEntry::System(
+                "Clipboard is empty (no text found).".to_string(),
+            ));
+        }
+        Err(err) => {
+            app.entries.push(crate::app::ChatEntry::Error(format!(
+                "Failed to read system clipboard: {err}"
+            )));
         }
     }
-    out
+}
+
+#[cfg(not(test))]
+fn write_clipboard(text: &str) -> clipboard::CopyTarget {
+    clipboard::copy_text(text)
+}
+
+#[cfg(not(test))]
+fn read_clipboard() -> std::result::Result<String, String> {
+    clipboard::paste_text()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+fn write_clipboard(text: &str) -> clipboard::CopyTarget {
+    TEST_CLIPBOARD.with(|cell| {
+        *cell.borrow_mut() = text.to_string();
+    });
+    clipboard::write_osc52_clipboard(text);
+    clipboard::CopyTarget::SystemAndOsc52
+}
+
+#[cfg(test)]
+fn read_clipboard() -> std::result::Result<String, String> {
+    Ok(TEST_CLIPBOARD.with(|cell| cell.borrow().clone()))
 }
 
 #[cfg(test)]
@@ -693,7 +771,7 @@ mod tests {
         let mut app = AppState::new(sample_snapshot(ControlGateState::Discovery), "demo".into());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.input.insert_str("/m");
-        assert_eq!(app.command_matches().len(), 3);
+        assert_eq!(app.command_matches().len(), 4);
         press(&mut app, &tx, KeyCode::Down);
         press(&mut app, &tx, KeyCode::Tab);
         assert_eq!(app.input.lines(), &["/memories"]);
@@ -1311,5 +1389,128 @@ mod tests {
         // Close modal with Esc
         press(&mut app, &tx, KeyCode::Esc);
         assert!(app.active_diff_modal.is_none());
+    }
+
+    #[test]
+    fn test_clipboard_paste_copy_shortcuts_mouse_toggle_and_remember() {
+        use allyh_core::UiEvent;
+        use allyh_memory::{ArchitecturalDecision, ScoredDecision};
+        use chrono::Utc;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut app = AppState::new(sample_snapshot(ControlGateState::Discovery), "allyh".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let highlighter = MarkdownHighlighter::new();
+
+        // 1. Bracketed paste inserts multi-line text cleanly without prematurely submitting.
+        handle_terminal_event(
+            Event::Paste("first line\r\nsecond line\nthird line".to_string()),
+            &mut app,
+            &tx,
+        );
+        assert_eq!(
+            app.input.lines(),
+            &["first line", "second line", "third line"]
+        );
+        assert!(rx.try_recv().is_err(), "paste must not auto-submit");
+        let _ = app.take_input_text();
+
+        // 2. Ctrl+Shift+C copies snippet to clipboard and does NOT quit the TUI.
+        app.entries.push(crate::app::ChatEntry::Assistant {
+            text: "Use this snippet:\n```rust\nlet x = 42;\n```".to_string(),
+            streaming: false,
+        });
+        handle_terminal_event(
+            Event::Key(KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            &mut app,
+            &tx,
+        );
+        assert!(!app.should_quit, "Ctrl+Shift+C must copy, not quit");
+        assert_eq!(read_clipboard().unwrap(), "let x = 42;");
+
+        // 3. Ctrl+V pastes from clipboard into the composer.
+        handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            &mut app,
+            &tx,
+        );
+        assert_eq!(app.input.lines(), &["let x = 42;"]);
+        let _ = app.take_input_text();
+
+        // 4. Right-click pastes from clipboard into the composer.
+        handle_terminal_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut app,
+            &tx,
+        );
+        assert_eq!(app.input.lines(), &["let x = 42;"]);
+        let _ = app.take_input_text();
+
+        // 5. /copy reply copies full assistant reply; submitting via Enter drains pending_copy.
+        app.paste_text("/copy reply");
+        press(&mut app, &tx, KeyCode::Enter);
+        assert!(read_clipboard().unwrap().contains("Use this snippet:"));
+
+        // 6. F3 toggles mouse capture for native terminal text selection and updates status bar.
+        assert!(app.mouse_capture_enabled);
+        press(&mut app, &tx, KeyCode::F(3));
+        assert!(!app.mouse_capture_enabled);
+        let select_screen = screen(&mut app, &highlighter, 120, 36);
+        assert!(select_screen.contains("Select(F3)"));
+
+        // 7. UiEvent::MemoriesList refreshes inspector.activated_memories, and `y` in Memories copies it.
+        let now = Utc::now();
+        app.apply_ui_event(UiEvent::MemoriesList(vec![ScoredDecision {
+            decision: ArchitecturalDecision {
+                id: "mem-12345678".into(),
+                repo_id: "r".into(),
+                scope_id: "default".into(),
+                topic: "storage".into(),
+                rule_statement: "Always store state out-of-tree in LanceDB".into(),
+                rationale: "Keep repo clean".into(),
+                affected_paths: Vec::new(),
+                vector: Vec::new(),
+                valid_at: now,
+                invalid_at: None,
+                superseded_by: None,
+            },
+            score: 1.0,
+            pinned: false,
+        }]));
+        assert_eq!(app.inspector.activated_memories.len(), 1);
+        app.focus = FocusPane::Memories;
+        press(&mut app, &tx, KeyCode::Char('y'));
+        assert_eq!(
+            read_clipboard().unwrap(),
+            "[storage] Always store state out-of-tree in LanceDB"
+        );
+
+        // 8. /remember and /memories add parse into UserCommand::RecordDecision.
+        assert!(matches!(
+            app.parse_submission("/remember [tui] Enable bracketed paste"),
+            Some(UserCommand::RecordDecision(ref c))
+                if c.topic == "tui" && c.rule_statement == "Enable bracketed paste"
+        ));
+        assert!(matches!(
+            app.parse_submission("/memories add Never block the render loop"),
+            Some(UserCommand::RecordDecision(ref c))
+                if c.topic == "architecture" && c.rule_statement == "Never block the render loop"
+        ));
+
+        // 9. Plain Ctrl+C (without Shift) still quits cleanly.
+        handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &mut app,
+            &tx,
+        );
+        assert!(app.should_quit);
     }
 }

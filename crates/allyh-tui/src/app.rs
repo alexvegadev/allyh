@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use allyh_core::{AllyHOrchestrator, ControlGateState, InspectorSnapshot, UiEvent, UserCommand};
 use allyh_env::CheckpointDiffReport;
-use allyh_memory::{RepoProfile, WorkerStatus, load_skill_markdown_file};
+use allyh_memory::{CandidateDecision, RepoProfile, WorkerStatus, load_skill_markdown_file};
 use allyh_tools::{PendingCommandApproval, ToolExecutionRecord, parse_mcp_server_spec};
 use crossterm::event::KeyCode;
 use ratatui::style::Style;
@@ -20,12 +20,15 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new("/plan", "<goal>", "Propose a change for approval"),
     SlashCommand::new("/model", "[spec]", "Show or switch the reasoning model"),
     SlashCommand::new("/memories", "", "List active project decisions"),
+    SlashCommand::new("/remember", "<rule>", "Save an architectural memory invariant"),
     SlashCommand::new("/timeline", "", "Browse active & superseded decision history"),
     SlashCommand::new("/sessions", "[cmd]", "Browse or resume prior repository sessions"),
     SlashCommand::new("/skills", "[cmd]", "List, show, pin, import, or remove skills"),
     SlashCommand::new("/sim", "[cmd]", "Inspect SIM ledger, problems, or active harness"),
     SlashCommand::new("/pin", "[id]", "Pin or unpin a decision"),
     SlashCommand::new("/invalidate", "[id]", "Retire a decision"),
+    SlashCommand::new("/copy", "[what]", "Copy snippet, reply, code, diff, memory, or all"),
+    SlashCommand::new("/mouse", "", "Toggle mouse wheel capture vs text selection"),
     SlashCommand::new("/db-status", "", "Inspect storage and table counts"),
     SlashCommand::new("/config", "[cmd]", "Inspect or override polyglot verification config"),
     SlashCommand::new("/lsp", "[cmd]", "Show LSP bridge status or restart servers"),
@@ -33,7 +36,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand::new("/diff", "", "Show unified diff since pre-plan checkpoint"),
     SlashCommand::new("/rollback", "", "Restore workspace to pre-plan checkpoint"),
     SlashCommand::new("/compact", "", "Compact conversation history"),
-    SlashCommand::new("/refresh", "", "Rescan files and run project check"),
+    SlashCommand::new("/refresh", "", "Rescan files, memories, and run project check"),
     SlashCommand::new("/help", "", "Show commands and shortcuts"),
     SlashCommand::new("/quit", "", "Close the session"),
 ];
@@ -133,6 +136,8 @@ pub struct AppState {
     pub commands_dismissed: bool,
     pub selected_memory_idx: usize,
     pub pending_command_approval: Option<PendingCommandApproval>,
+    pub mouse_capture_enabled: bool,
+    pub pending_copy: Option<(&'static str, String)>,
     pub should_quit: bool,
     pub busy: bool,
 }
@@ -158,6 +163,8 @@ impl AppState {
             commands_dismissed: false,
             selected_memory_idx: 0,
             pending_command_approval: None,
+            mouse_capture_enabled: true,
+            pending_copy: None,
             should_quit: false,
             busy: false,
         }
@@ -207,6 +214,149 @@ impl AppState {
             }
         }
         None
+    }
+
+    /// Return copyable content for an explicit `/copy [target]` selector or contextual default.
+    pub fn copyable_snippet(&self, target: &str) -> Option<(&'static str, String)> {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "" | "latest" => {
+                if self.active_diff_modal.is_none() && self.focus == FocusPane::Memories {
+                    if let Some(mem) = self.selected_memory_text() {
+                        return Some(("selected memory", mem));
+                    }
+                }
+                self.latest_copyable_snippet()
+            }
+            "reply" | "assistant" | "last" => self.entries.iter().rev().find_map(|entry| {
+                if let ChatEntry::Assistant { text, .. } = entry
+                    && !text.trim().is_empty()
+                {
+                    Some(("assistant reply", text.clone()))
+                } else {
+                    None
+                }
+            }),
+            "code" => self.entries.iter().rev().find_map(|entry| match entry {
+                ChatEntry::Assistant { text, .. } | ChatEntry::System(text) => {
+                    extract_last_fenced_code_block(text).map(|code| ("code block", code))
+                }
+                _ => None,
+            }),
+            "tool" => self
+                .entries
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    ChatEntry::ToolCard {
+                        record,
+                        expanded: true,
+                    } if !record.output_text.trim().is_empty() => {
+                        Some(("tool output", record.output_text.clone()))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.entries.iter().rev().find_map(|entry| match entry {
+                        ChatEntry::ToolCard { record, .. }
+                            if !record.output_text.trim().is_empty() =>
+                        {
+                            Some(("tool output", record.output_text.clone()))
+                        }
+                        _ => None,
+                    })
+                }),
+            "diff" => self
+                .active_diff_modal
+                .as_ref()
+                .filter(|d| !d.unified_diff.trim().is_empty())
+                .map(|d| ("checkpoint diff", d.unified_diff.clone()))
+                .or_else(|| {
+                    self.entries.iter().rev().find_map(|entry| match entry {
+                        ChatEntry::System(msg) if msg.contains("```diff") => {
+                            extract_last_fenced_code_block(msg)
+                                .map(|diff| ("checkpoint diff", diff))
+                        }
+                        _ => None,
+                    })
+                }),
+            "memory" | "memories" => {
+                if let Some(mem) = self.selected_memory_text() {
+                    Some(("selected memory", mem))
+                } else if !self.inspector.activated_memories.is_empty() {
+                    let all = self
+                        .inspector
+                        .activated_memories
+                        .iter()
+                        .map(|m| format!("[{}] {}", m.decision.topic, m.decision.rule_statement))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(("active memories", all))
+                } else {
+                    None
+                }
+            }
+            "input" | "prompt" => {
+                let text = self.input.lines().join("\n");
+                (!text.trim().is_empty()).then_some(("prompt input", text))
+            }
+            "all" | "chat" | "transcript" => {
+                let mut blocks = Vec::new();
+                for entry in &self.entries {
+                    match entry {
+                        ChatEntry::User(text) => blocks.push(format!("You:\n{text}")),
+                        ChatEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                            blocks.push(format!("AllyH:\n{text}"));
+                        }
+                        ChatEntry::ToolCard { record, .. } => {
+                            blocks.push(format!(
+                                "Tool ({}):\n{}",
+                                record.compact_header, record.output_text
+                            ));
+                        }
+                        ChatEntry::System(msg) => blocks.push(format!("System:\n{msg}")),
+                        ChatEntry::Error(err) => blocks.push(format!("Error:\n{err}")),
+                        _ => {}
+                    }
+                }
+                (!blocks.is_empty()).then(|| ("conversation transcript", blocks.join("\n\n")))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn selected_memory_text(&self) -> Option<String> {
+        self.inspector
+            .activated_memories
+            .get(self.selected_memory_idx)
+            .map(|m| format!("[{}] {}", m.decision.topic, m.decision.rule_statement))
+    }
+
+    /// Insert pasted text (possibly multi-line) into the composer without submitting.
+    pub fn paste_text(&mut self, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let mut lines = normalized.split('\n');
+        if let Some(first) = lines.next() {
+            self.input.insert_str(first);
+        }
+        for line in lines {
+            self.input.insert_newline();
+            self.input.insert_str(line);
+        }
+        self.command_index = 0;
+        self.commands_dismissed = false;
+    }
+
+    pub fn toggle_mouse_capture(&mut self) {
+        self.mouse_capture_enabled = !self.mouse_capture_enabled;
+        let msg = if self.mouse_capture_enabled {
+            "Mouse capture enabled (wheel scrolling & right-click paste active; press F3 for native terminal text selection)."
+        } else {
+            "Mouse capture disabled — drag with mouse to select/copy terminal text freely (press F3 to re-enable wheel scrolling)."
+        };
+        self.entries.push(ChatEntry::System(msg.to_string()));
     }
 
     pub fn cycle_focus(&mut self, reverse: bool) {
@@ -310,7 +460,38 @@ impl AppState {
                     let plan = AllyHOrchestrator::build_quick_plan(arg);
                     Some(UserCommand::ProposePlan(plan))
                 }
-                "memories" => Some(UserCommand::RequestMemories),
+                "memories" | "memory" => self.parse_memories_command(arg),
+                "remember" => self.parse_remember_command(arg),
+                "copy" => {
+                    if arg.eq_ignore_ascii_case("help") {
+                        self.entries.push(ChatEntry::System(
+                            "### Copy Command\n\
+                             - `/copy`  Copy latest diff, tool output, code block, reply, or selected memory\n\
+                             - `/copy reply`  Copy latest full assistant reply\n\
+                             - `/copy code`  Copy latest fenced code block\n\
+                             - `/copy tool`  Copy latest tool card output\n\
+                             - `/copy diff`  Copy latest checkpoint diff\n\
+                             - `/copy memory`  Copy selected (or all active) memories\n\
+                             - `/copy all`  Copy full conversation transcript"
+                                .to_string(),
+                        ));
+                    } else if let Some((kind, content)) = self.copyable_snippet(arg) {
+                        self.pending_copy = Some((kind, content));
+                    } else if arg.is_empty() {
+                        self.entries.push(ChatEntry::System(
+                            "Nothing to copy yet (no diff, tool card, code block, or assistant reply).".to_string(),
+                        ));
+                    } else {
+                        self.entries.push(ChatEntry::System(format!(
+                            "Nothing found to copy for '{arg}'. Try `/copy`, `/copy reply`, `/copy code`, `/copy tool`, `/copy diff`, `/copy memory`, or `/copy all`."
+                        )));
+                    }
+                    None
+                }
+                "mouse" => {
+                    self.toggle_mouse_capture();
+                    None
+                }
                 "timeline" => Some(UserCommand::RequestTimeline),
                 "sessions" | "session" => self.parse_sessions_command(arg),
                 "skills" | "skill" => self.parse_skills_command(cmd.as_str(), arg),
@@ -383,10 +564,13 @@ impl AppState {
                     help.push_str(
                         "\n### Shortcuts\n\
                         - Enter sends. Alt+Enter, Shift+Enter, or Ctrl+J adds a line.\n\
+                        - Ctrl+V, Ctrl+Shift+V, Shift+Insert, or Right-click pastes from clipboard (multi-line safe).\n\
+                        - Ctrl+Y or Ctrl+Shift+C copies latest snippet to system clipboard (or use `/copy [what]`).\n\
+                        - F3 (or `/mouse`) toggles mouse capture so you can drag-select terminal text natively.\n\
                         - Tab / Shift+Tab change focus. Esc returns to the prompt.\n\
                         - In the command list, Up/Down select and Tab completes. Esc dismisses.\n\
-                        - In chat or plan review, use arrows, PgUp/PgDn, Home or End.\n\
-                        - In memories, Up/Down select, p pins and x invalidates.\n\
+                        - In chat or plan review, use arrows, PgUp/PgDn, Home or End. Press y to copy.\n\
+                        - In memories, Up/Down select, y copies, p pins and x invalidates.\n\
                         - Ctrl+T or F2 toggles tool output. Ctrl+C quits.",
                     );
                     self.entries.push(ChatEntry::System(help));
@@ -482,6 +666,11 @@ impl AppState {
                 self.inspector.worker_status = status;
             }
             UiEvent::MemoriesList(list) => {
+                self.inspector.activated_memories = list.clone();
+                if self.selected_memory_idx >= self.inspector.activated_memories.len() {
+                    self.selected_memory_idx =
+                        self.inspector.activated_memories.len().saturating_sub(1);
+                }
                 if list.is_empty() {
                     self.entries.push(ChatEntry::System(
                         "No active architectural invariants stored for this repository partition."
@@ -1285,6 +1474,53 @@ impl AppState {
                 None
             }
         }
+    }
+
+    fn parse_memories_command(&mut self, arg: &str) -> Option<UserCommand> {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("ls") {
+            return Some(UserCommand::RequestMemories);
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let rest = parts.next().unwrap_or("").trim();
+        match sub.as_str() {
+            "add" | "new" | "save" | "remember" => self.parse_remember_command(rest),
+            _ => {
+                self.entries.push(ChatEntry::System(
+                    "### Memories Commands\n\
+                     - `/memories`  List & refresh active architectural invariants\n\
+                     - `/memories add <rule>` or `/remember <rule>`  Record a new invariant (optional `[topic]` prefix)"
+                        .to_string(),
+                ));
+                None
+            }
+        }
+    }
+
+    fn parse_remember_command(&mut self, arg: &str) -> Option<UserCommand> {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            self.entries.push(ChatEntry::System(
+                "Usage: `/remember [topic] <rule statement>` (e.g. `/remember [storage] Always use LanceDB for state`)".to_string(),
+            ));
+            return None;
+        }
+        let (topic, rule_statement) = if let Some(after_open) = trimmed.strip_prefix('[')
+            && let Some((raw_topic, rest)) = after_open.split_once(']')
+            && !raw_topic.trim().is_empty()
+            && !rest.trim().is_empty()
+        {
+            (raw_topic.trim().to_string(), rest.trim().to_string())
+        } else {
+            ("architecture".to_string(), trimmed.to_string())
+        };
+        Some(UserCommand::RecordDecision(CandidateDecision {
+            topic,
+            rule_statement,
+            rationale: "Explicitly recorded by user in TUI".to_string(),
+            affected_paths: Vec::new(),
+        }))
     }
 
     fn parse_sessions_command(&mut self, arg: &str) -> Option<UserCommand> {

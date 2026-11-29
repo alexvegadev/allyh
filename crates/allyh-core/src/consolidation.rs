@@ -110,6 +110,9 @@ pub fn extract_heuristic_decisions(user_prompt: &str) -> Vec<CandidateDecision> 
         || lower.starts_with("decision:")
         || lower.starts_with("override:")
         || lower.starts_with("invariant:")
+        || lower.starts_with("memory:")
+        || lower.starts_with("remember:")
+        || lower.starts_with("remember that ")
         || lower.contains("architectural constraint")
         || lower.contains("architectural rule")
         || lower.contains("override the ")
@@ -122,19 +125,7 @@ pub fn extract_heuristic_decisions(user_prompt: &str) -> Vec<CandidateDecision> 
         return Vec::new();
     }
 
-    let cleaned = trimmed
-        .trim_start_matches("Rule:")
-        .trim_start_matches("rule:")
-        .trim_start_matches("Constraint:")
-        .trim_start_matches("constraint:")
-        .trim_start_matches("Decision:")
-        .trim_start_matches("decision:")
-        .trim_start_matches("Override:")
-        .trim_start_matches("override:")
-        .trim_start_matches("Invariant:")
-        .trim_start_matches("invariant:")
-        .trim()
-        .to_string();
+    let cleaned = strip_rule_prefix(trimmed).to_string();
 
     let topic = infer_topic(&cleaned);
     let affected_paths = infer_affected_paths(&cleaned);
@@ -145,6 +136,26 @@ pub fn extract_heuristic_decisions(user_prompt: &str) -> Vec<CandidateDecision> 
         rationale: "Explicitly established by user turn".to_string(),
         affected_paths,
     }]
+}
+
+fn strip_rule_prefix(input: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "rule:",
+        "constraint:",
+        "decision:",
+        "override:",
+        "invariant:",
+        "memory:",
+        "remember:",
+        "remember that ",
+    ];
+    let lower = input.to_ascii_lowercase();
+    for prefix in PREFIXES {
+        if lower.starts_with(prefix) {
+            return input[prefix.len()..].trim();
+        }
+    }
+    input.trim()
 }
 
 fn infer_topic(statement: &str) -> String {
